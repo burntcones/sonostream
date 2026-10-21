@@ -1,6 +1,6 @@
 {
-  "versionCode": 45,
-  "versionName": "2.3.23",
-  "apkUrl": "https://github.com/burntcones/sonostream/releases/download/v2.3.23/aux.apk",
-  "releaseNotes": "When the WiFi is shaky and the speaker briefly stops answering, Aux now keeps the speaker selected instead of losing it — no more 'no speaker' gaps while it reconnects."
+  "versionCode": 46,
+  "versionName": "2.3.24",
+  "apkUrl": "https://github.com/burntcones/sonostream/releases/download/v2.3.24/aux.apk",
+  "releaseNotes": "Fixes songs cutting off mid-way: if the tablet briefly freezes, Aux no longer restarts a mix the speaker is still playing. Also stops each mix playing twice in a row when the tablet has duplicate copies of the music folder."
 }
