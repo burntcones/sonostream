@@ -52,6 +52,11 @@ The EQ decode path produces a WAV stream of unknown exact size (MediaCodec outpu
 ### File Area Layout (v2.3.1)
 `.file-area` is a flex column owning `.file-toolbar` (search + sort, fixed) above `.file-list-scroll` (the actual scroller, holds `#fileList`). Folder headers use `position: sticky; top: 0` inside `.file-list-scroll`. Toolbar is OUTSIDE the scroll container, so there's no sticky-positioning gap for ghosted scrolled-past content to bleed through (the v2.3.1 fix). In tablet mode (≥768px) `.file-area` has explicit `height: calc(100vh - 120px)` to anchor the flex-wrap row, plus a 6px drag-handle `.resizer` between file area and player bar that resizes `.player-bar` width 280–720px (persisted to `localStorage.playerBarWidth`).
 
+### Mid-Song Restart After a Tablet Freeze + Duplicate-Folder Double Play (fixed v2.3.24)
+- **Auto-resume restarted a mix the speaker was still playing.** BC USQ 2026-10-21 16:05: Android froze the tablet's process for 37 min (no log lines at all). Sonos kept about 45–50 MB of read-ahead buffered (roughly 40 min at 160 kbps), so it played on. On wake, the 37-min-stale `lastOk` tripped `checkSpeakerUnreachable`. Re-discovery found the speaker at the **same** IP, and `autoResumeCurrentTrack` re-issued `SetAVTransportURI`, restarting a 5 h mix at 0:00, 3 h in. To listeners, a song cut mid-way. Fix: `Diagnostics.alreadyPlaying(state, speakerUri, wantUri)`. Auto-resume first reads `GetTransportInfo` + `GetPositionInfo`'s TrackURI and skips the restart if the speaker is PLAYING/TRANSITIONING exactly `audioUriFor(current)` (log: `still playing … — not restarting`). Sonos echoes TrackURI with URLEncoder's exact encoding (verified from dumps: `%27 %2C %28 %29`). A network change still restarts, because the speaker's URL then carries the tablet's old IP. The *cause* of the freeze is the tablet's battery management; the remedy is device settings (`docs/IOI-tablet-settings.md`).
+- **Every mix played twice.** The queue's "duplicates" are really 2–3 copies of the music folder on the tablet (`BC LOFI/BC LOFI/X.mp3`, `BC LOFI/BC LOFI/BC LOFI/X.mp3`, `BC LOFI (1)/…`). `PlaybackQueue.nextDistinctIndex` compared full paths, so University Hall and IOI played each hour-long mix back-to-back twice. It now compares file **names**.
+- The University Hall "song skips inside a mix" report that started this is **not** explained by either fix. UH logs show no Aux action mid-mix, and the same files on the dev Mac (`~/Downloads/Music/BC Song/`) decode with zero errors. The next step is to clip the file at the reported time.
+
 ### Auto-Resume State Gate + Foreign-Stream Stand-Down (v2.3.22)
 Two related monitor behaviours, one release:
 - **Auto-resume gate.** v2.3.21's `autoResumeCurrentTrack` fired after any recovery re-discovery whenever a queue existed — never checked transport state. BC USQ reported music starting overnight in a closed shop: staff pause at close (Pause keeps the queue; only Stop clears it), lock the tablet, overnight DHCP churn fires the recovery path, auto-resume plays into an empty mall. Fix: `Diagnostics.shouldAutoResume(lastRealTransportState)` — resume only from PLAYING/TRANSITIONING. `lastRealTransportState` tracks the last state that wasn't UNKNOWN, because outage polls return UNKNOWN and must not erase what the speaker was doing before it went dark. **USQ root cause still unconfirmed from logs** (alternative: Sonos alarm) — the flaw was real by inspection regardless.
@@ -133,7 +138,7 @@ export ANDROID_HOME="$HOME/Library/Android/sdk"
 - Repo: github.com/burntcones/sonostream (public)
 - `gh` CLI is authenticated as `burntcones`
 - OTA manifest: `update.json` in repo root (raw URL: `https://raw.githubusercontent.com/burntcones/sonostream/main/update.json`)
-- Current version: versionCode 45, versionName 2.3.23
+- Current version: versionCode 46, versionName 2.3.24
 
 ## OTA Update Workflow
 1. Bump `versionCode` and `versionName` in `app/build.gradle`

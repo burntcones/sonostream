@@ -13,15 +13,18 @@ object PlaybackQueue {
      * mix loops its first stretch instead of moving on. Advancing to the next
      * *distinct* file breaks that loop.
      *
-     * Compares by full path: two entries are duplicates only if they're literally
-     * the same file. Returns `files.size` when everything remaining is the same
-     * file (the caller treats that as end-of-queue).
+     * Compares by file name, not full path: the "duplicates" are really two
+     * copies of the music folder on the tablet (University Hall 2026-10-21:
+     * `BC LOFI/BC LOFI/X.mp3` and `BC LOFI/BC LOFI/BC LOFI/X.mp3`), so a
+     * full-path match let every mix play twice back-to-back. Returns
+     * `files.size` when everything remaining is the same file (the caller
+     * treats that as end-of-queue).
      */
     fun nextDistinctIndex(files: List<String>, currentIndex: Int): Int {
         if (currentIndex !in files.indices) return currentIndex + 1
-        val current = files[currentIndex]
+        val name = files[currentIndex].substringAfterLast('/')
         var i = currentIndex + 1
-        while (i < files.size && files[i] == current) i++
+        while (i < files.size && files[i].substringAfterLast('/') == name) i++
         return i
     }
 }

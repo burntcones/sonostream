@@ -180,6 +180,12 @@ class ApiServer(
         val files = queueFiles
         val sp = SonosManager.speakers[queueSpeakerName] ?: return
         val current = files.getOrNull(queueIndex) ?: return
+        val state = SonosManager.getTransportInfo(sp)
+        val speakerUri = SonosManager.getPositionInfo(sp).optString("uri", "")
+        if (Diagnostics.alreadyPlaying(state, speakerUri, audioUriFor(current))) {
+            AudioProcessor.log("Monitor: ${sp.name} still playing ${File(current).name} after $reason — not restarting")
+            return
+        }
         AudioProcessor.log("Monitor: auto-resume after $reason -> ${File(current).name} on ${sp.name}@${sp.ip}")
         playTrackOnSonos(current, sp)
     }
@@ -399,13 +405,15 @@ class ApiServer(
     }
 
     /** Build the audio URI for [file] and call playUri on [sp]. */
-    private fun playTrackOnSonos(file: String, sp: SonosSpeaker) {
-        val localIp = getLocalIp()
-        val port = listeningPort
+    private fun audioUriFor(file: String): String {
         val encodedPath = java.net.URLEncoder.encode(file, "UTF-8").replace("+", "%20")
         val eqActive = !eq.bypass && eq.getBands().any { it.enabled && it.gainDb != 0f }
         val cacheBust = if (eqActive) "?eq=${eq.settingsHash()}" else ""
-        val audioUri = "http://$localIp:$port/audio/$encodedPath$cacheBust"
+        return "http://${getLocalIp()}:$listeningPort/audio/$encodedPath$cacheBust"
+    }
+
+    private fun playTrackOnSonos(file: String, sp: SonosSpeaker) {
+        val audioUri = audioUriFor(file)
         val title = File(file).nameWithoutExtension
         SonosManager.playUri(sp, audioUri, title)
         // Reset so the very next poll doesn't see PLAYING→STOPPED spuriously.

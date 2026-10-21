@@ -32,7 +32,15 @@ class PlaybackQueueTest {
         assertEquals(2, PlaybackQueue.nextDistinctIndex(listOf("A", "B"), 1))
     }
 
-    @Test fun comparesByFullPathSoSameNameDifferentFolderIsDistinct() {
-        assertEquals(1, PlaybackQueue.nextDistinctIndex(listOf("/x/T.mp3", "/y/T.mp3"), 0))
+    @Test fun sameNameInAnotherFolderIsADuplicate() {
+        // University Hall 2026-10-21: the tablet holds two copies of the lofi
+        // folder, so each mix arrives twice under different paths and played
+        // back-to-back — every hour-long mix heard twice in a row.
+        val q = listOf("/BC LOFI/BC LOFI/GQ.mp3", "/BC LOFI/BC LOFI/BC LOFI/GQ.mp3", "/BC LOFI/BC LOFI/Half.mp3")
+        assertEquals(2, PlaybackQueue.nextDistinctIndex(q, 0))
+    }
+
+    @Test fun differentNamesAreDistinctEvenInOneFolder() {
+        assertEquals(1, PlaybackQueue.nextDistinctIndex(listOf("/x/T.mp3", "/x/U.mp3"), 0))
     }
 }

@@ -78,6 +78,20 @@ object Diagnostics {
         lastRealState == "PLAYING" || lastRealState == "TRANSITIONING"
 
     /**
+     * True when the speaker is already playing exactly the URL auto-resume
+     * would send — restarting would only throw the listener back to 0:00.
+     *
+     * BC USQ 2026-10-21 16:05: Android froze the tablet's process for 37 min
+     * while the speaker played on from its ~45 MB read-ahead buffer. On wake
+     * the 37-min-stale lastOk tripped the unreachable check, re-discovery
+     * found the speaker at the same IP, and auto-resume restarted a 5 h mix
+     * 3 h in — a song cut mid-way. A network change still restarts: the
+     * speaker's URL then carries the tablet's old IP.
+     */
+    fun alreadyPlaying(state: String, speakerUri: String, wantUri: String): Boolean =
+        (state == "PLAYING" || state == "TRANSITIONING") && speakerUri.isNotEmpty() && speakerUri == wantUri
+
+    /**
      * True when Sonos is playing something we didn't serve (Spotify Connect,
      * the Sonos app, alarms). Our URIs always contain ":8077/audio/" whatever
      * the tablet's current IP; empty means no session at all. The monitor must
