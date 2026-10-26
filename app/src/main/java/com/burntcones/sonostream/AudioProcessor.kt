@@ -338,6 +338,71 @@ object AudioProcessor {
         }
     }
 
+    /**
+     * Crossfade mode: play [files] from [startIndex] (the first one from
+     * [startOffsetUs]) as ONE continuous WAV stream with the joins blended
+     * (Crossfade.kt), the live EQ applied to the mix. Returns how the stream
+     * ended, or null when the speaker hung up first (normal on pause/skip).
+     *
+     * The WAV header claims the largest size the format allows (~6.7 h at
+     * 44.1 kHz stereo); the stream is chunked, so the claim only matters if
+     * Sonos stops reading there, which the monitor then resumes from.
+     */
+    fun streamMix(
+        files: List<String>,
+        startIndex: Int,
+        startOffsetUs: Long,
+        fadeSec: Double,
+        liveEq: ParametricEQ,
+        timeline: TrackTimeline,
+        keepGoing: () -> Boolean,
+        output: OutputStream,
+    ): MixEnd? {
+        log("Mix START: ${files.getOrNull(startIndex)?.let { File(it).name }} (idx=$startIndex of ${files.size}, from ${startOffsetUs / 1_000_000}s, fade ${fadeSec}s)")
+        var streamEq: ParametricEQ? = null
+        var lastEqVersion = -1L
+        var channels = 2
+        var bytesWritten = 0L
+        return try {
+            val end = runMix(
+                files = files, startIndex = startIndex, startOffsetUs = startOffsetUs, fadeSec = fadeSec,
+                open = { i, offsetUs ->
+                    MediaCodecSource.open(files[i], offsetUs)?.also { log("Mix: streaming ${File(files[i]).name} (idx=$i)") }
+                },
+                timeline = timeline,
+                keepGoing = keepGoing,
+                onFormat = { sr, ch ->
+                    channels = ch
+                    streamEq = ParametricEQ(sr).also { syncEqParams(it, liveEq) }
+                    lastEqVersion = liveEq.version
+                    writeWavHeaderToStream(output, sr, ch, 0xFFFFFFFFL - 44)
+                },
+                write = { block ->
+                    val eq = streamEq!!
+                    if (liveEq.version != lastEqVersion) {
+                        syncEqParams(eq, liveEq)
+                        lastEqVersion = liveEq.version
+                    }
+                    eq.process(block, channels)
+                    val pcm = ByteArray(block.size * 2)
+                    val buf = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN)
+                    for (v in block) buf.putShort((v.coerceIn(-1f, 1f) * 32767f).toInt().toShort())
+                    output.write(pcm)
+                    bytesWritten += pcm.size
+                },
+            )
+            output.flush()
+            log("Mix END: $end — ${bytesWritten}b written")
+            end
+        } catch (e: IOException) {
+            log("Mix ended (speaker hung up) after ${bytesWritten}b: ${e.message}")
+            null
+        } catch (e: Exception) {
+            logErr("Mix FAILED after ${bytesWritten}b", e)
+            null
+        }
+    }
+
     private fun writeWavHeaderToStream(out: OutputStream, sampleRate: Int, channels: Int, dataSize: Long) {
         val bitsPerSample = 16
         val byteRate = sampleRate * channels * bitsPerSample / 8
@@ -375,6 +440,105 @@ object AudioProcessor {
         val dir = File(cacheDir, "eq-cache")
         if (dir.exists()) {
             dir.listFiles()?.forEach { it.delete() }
+        }
+    }
+}
+
+/**
+ * One file decoded with MediaCodec, read block by block as floats — the
+ * crossfade stream's [PcmSource]. Same decode loop and stall guard as
+ * [AudioProcessor.streamProcess], which is left untouched.
+ * ponytail: the loop is duplicated rather than shared, to keep the proven EQ
+ * path byte-for-byte as it was; fold the two together once crossfade has run
+ * in the cafes for a while.
+ */
+class MediaCodecSource private constructor(
+    private val extractor: MediaExtractor,
+    private val codec: MediaCodec,
+    override val sampleRate: Int,
+    override val channels: Int,
+    private val name: String,
+) : PcmSource {
+    private var inputDone = false
+    private var outputDone = false
+    private val info = MediaCodec.BufferInfo()
+
+    override fun read(): FloatArray? {
+        var stalls = 0
+        while (!outputDone) {
+            var progressed = false
+            if (!inputDone) {
+                val idx = codec.dequeueInputBuffer(10_000)
+                if (idx >= 0) {
+                    progressed = true
+                    val read = extractor.readSampleData(codec.getInputBuffer(idx)!!, 0)
+                    if (read < 0) {
+                        codec.queueInputBuffer(idx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        inputDone = true
+                    } else {
+                        codec.queueInputBuffer(idx, 0, read, extractor.sampleTime, 0)
+                        extractor.advance()
+                    }
+                }
+            }
+            val outIdx = codec.dequeueOutputBuffer(info, 10_000)
+            if (outIdx >= 0) {
+                progressed = true
+                if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
+                var block: FloatArray? = null
+                if (info.size > 0) {
+                    val out = codec.getOutputBuffer(outIdx)!!
+                    out.position(info.offset)
+                    out.limit(info.offset + info.size)
+                    val shorts = out.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                    block = FloatArray(shorts.remaining()) { shorts.get() / 32768f }
+                }
+                codec.releaseOutputBuffer(outIdx, false)
+                if (block != null) return block
+            } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                progressed = true
+            }
+            if (progressed) stalls = 0
+            else if (++stalls >= 500) { // ~5 s of nothing: a stuck decoder
+                AudioProcessor.log("Mix: decoder stalled in $name — treating as the end of it")
+                outputDone = true
+            }
+        }
+        return null
+    }
+
+    override fun close() {
+        try { codec.stop() } catch (_: Exception) {}
+        try { codec.release() } catch (_: Exception) {}
+        try { extractor.release() } catch (_: Exception) {}
+    }
+
+    companion object {
+        /** Open [path] from [offsetUs]; null (logged) when it can't be decoded. */
+        fun open(path: String, offsetUs: Long): MediaCodecSource? {
+            val extractor = MediaExtractor()
+            return try {
+                extractor.setDataSource(path)
+                val track = (0 until extractor.trackCount).firstOrNull {
+                    extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
+                } ?: throw IOException("no audio track")
+                extractor.selectTrack(track)
+                val format = extractor.getTrackFormat(track)
+                if (offsetUs > 0) extractor.seekTo(offsetUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                val codec = MediaCodec.createDecoderByType(format.getString(MediaFormat.KEY_MIME)!!)
+                codec.configure(format, null, null, 0)
+                codec.start()
+                MediaCodecSource(
+                    extractor, codec,
+                    format.getInteger(MediaFormat.KEY_SAMPLE_RATE),
+                    format.getInteger(MediaFormat.KEY_CHANNEL_COUNT),
+                    File(path).name,
+                )
+            } catch (e: Exception) {
+                AudioProcessor.log("Mix: cannot open ${File(path).name} — ${e.message}")
+                extractor.release()
+                null
+            }
         }
     }
 }

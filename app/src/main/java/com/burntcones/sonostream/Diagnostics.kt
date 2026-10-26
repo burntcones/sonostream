@@ -93,13 +93,13 @@ object Diagnostics {
 
     /**
      * True when Sonos is playing something we didn't serve (Spotify Connect,
-     * the Sonos app, alarms). Our URIs always contain ":8077/audio/" whatever
-     * the tablet's current IP; empty means no session at all. The monitor must
-     * stand down for foreign sessions — advancing/zombie logic would yank the
-     * speaker away mid-song.
+     * the Sonos app, alarms). Our URIs always contain ":8077/audio/" (one file)
+     * or ":8077/mix/" (the crossfade stream) whatever the tablet's current IP;
+     * empty means no session at all. The monitor must stand down for foreign
+     * sessions — advancing/zombie logic would yank the speaker away mid-song.
      */
     fun isForeignUri(uri: String): Boolean =
-        uri.isNotEmpty() && !uri.contains(":8077/audio/")
+        uri.isNotEmpty() && !uri.contains(":8077/audio/") && !uri.contains(":8077/mix/")
 
     /**
      * True when a discovery that found NOTHING should leave the existing

@@ -39,6 +39,29 @@ class ApiServer(
     // erase what the speaker was doing before it went dark (auto-resume gate).
     @Volatile private var lastRealTransportState: String = ""
     @Volatile private var foreignSessionActive: Boolean = false
+
+    // ── Crossfade mode (v2.3.25) ─────────────────────────────────────────
+    // Off: Sonos gets one /audio/ URI per track, as always. On: Sonos gets one
+    // continuous /mix/ stream Aux decodes and blends itself (Crossfade.kt);
+    // the queue position comes from mapping Sonos's stream position back onto
+    // the tracks (TrackTimeline). Every recovery restarts the stream at the
+    // track and second the speaker had reached — never "advance", which in a
+    // continuous stream would skip ahead mid-track.
+    private val settings = context.getSharedPreferences("aux_settings", Context.MODE_PRIVATE)
+    // On unless staff switched it off on this tablet (owner's call, 2026-10-26: all outlets at once).
+    @Volatile private var crossfadeOn: Boolean = settings.getBoolean("crossfade", true)
+    private val CROSSFADE_SEC = 8.0
+
+    private class MixSession(val token: String, val files: List<String>, val startIndex: Int, val startOffsetSec: Int) {
+        val timeline = TrackTimeline()
+        /** How the stream ended, once a connection's generator ran to its end
+         *  (a speaker hanging up leaves it null). */
+        @Volatile var end: MixEnd? = null
+    }
+    @Volatile private var mix: MixSession? = null
+    /** Last (queue index, seconds in) the speaker was heard at in the mix. */
+    @Volatile private var mixPlayhead: Pair<Int, Int>? = null
+    private val durationSecCache = java.util.concurrent.ConcurrentHashMap<String, Int>()
     @Volatile private var monitorRunning: Boolean = true
     private var monitorThread: Thread? = null
 
@@ -182,13 +205,57 @@ class ApiServer(
         val current = files.getOrNull(queueIndex) ?: return
         val state = SonosManager.getTransportInfo(sp)
         val speakerUri = SonosManager.getPositionInfo(sp).optString("uri", "")
-        if (Diagnostics.alreadyPlaying(state, speakerUri, audioUriFor(current))) {
+        val m = mix
+        if (Diagnostics.alreadyPlaying(state, speakerUri, if (m != null) mixUri(m) else audioUriFor(current))) {
             AudioProcessor.log("Monitor: ${sp.name} still playing ${File(current).name} after $reason — not restarting")
             return
         }
         AudioProcessor.log("Monitor: auto-resume after $reason -> ${File(current).name} on ${sp.name}@${sp.ip}")
-        playTrackOnSonos(current, sp)
+        if (m != null) {
+            val (idx, sec) = mixPlayhead ?: (queueIndex to 0)
+            startMix(sp, idx, sec, "auto-resume after $reason")
+        } else {
+            playTrackOnSonos(current, sp)
+        }
     }
+
+    private fun mixUri(m: MixSession) = "http://${getLocalIp()}:$listeningPort/mix/${m.token}.wav"
+
+    /** Start (or restart) the crossfade stream on [sp] at queue [index], [offsetSec] in. */
+    private fun startMix(sp: SonosSpeaker, index: Int, offsetSec: Int, reason: String): Boolean {
+        val files = queueFiles
+        val file = files.getOrNull(index) ?: return false
+        val m = MixSession(java.util.UUID.randomUUID().toString().take(8), files, index, offsetSec)
+        mix = m
+        queueIndex = index
+        mixPlayhead = index to offsetSec
+        resetMixWatch()
+        AudioProcessor.log("Mix: $reason -> ${File(file).name} from ${offsetSec}s")
+        val ok = SonosManager.playUri(sp, mixUri(m), "Aux")
+        lastMonitoredState = "TRANSITIONING"
+        return ok
+    }
+
+    private fun resetMixWatch() {
+        lastPositionSec = -1
+        lastPositionChangeAtMs = 0L
+    }
+
+    /** Display length of a track (MediaStore-style estimate is fine for a progress bar). */
+    private fun trackDurationSec(file: String?): Int {
+        if (file == null) return 0
+        return durationSecCache.getOrPut(file) {
+            try {
+                val mmr = android.media.MediaMetadataRetriever()
+                try {
+                    mmr.setDataSource(file)
+                    ((mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L) / 1000).toInt()
+                } finally { mmr.release() }
+            } catch (_: Exception) { 0 }
+        }
+    }
+
+    private fun secToTimeStr(sec: Int): String = "%d:%02d:%02d".format(sec / 3600, (sec % 3600) / 60, sec % 60)
 
     /**
      * Keep re-discovering while the app holds no usable Sonos speaker.
@@ -267,6 +334,12 @@ class ApiServer(
         }
         val posSec = timeStrToSec(pos.optString("position", "0:00:00"))
         val durSec = timeStrToSec(pos.optString("duration", "0:00:00"))
+
+        val m = mix
+        if (m != null && uri.contains("/mix/${m.token}")) {
+            checkMix(m, sp, state, prev, posSec, now)
+            return
+        }
 
         // ── Health heartbeat (v2.3.12 diagnostic, no recovery) ────────
         // Once per 60s while a queue is active, snapshot the signals that
@@ -383,6 +456,82 @@ class ApiServer(
         autoAdvanceToNext(files, sp)
     }
 
+    /**
+     * The monitor's crossfade branch. Sonos sees one long track, so the queue
+     * position comes from the stream position, and every failure restarts the
+     * stream where the speaker had got to (the same three failure signals as
+     * single-track mode: STOPPED, frozen position, silent drop after a close).
+     */
+    private fun checkMix(m: MixSession, sp: SonosSpeaker, state: String, prev: String, posSec: Int, now: Long) {
+        val files = m.files
+        // Only a playing/paused poll knows where we are: a STOPPED one reads 0.
+        if (state == "PLAYING" || state == "PAUSED_PLAYBACK") {
+            val (idx, inSec) = m.timeline.locate(posSec.toDouble())?.let { it.first to it.second.toInt() }
+                ?: (m.startIndex to m.startOffsetSec)
+            mixPlayhead = idx to inSec
+            if (idx != queueIndex) {
+                queueIndex = idx
+                AudioProcessor.log("Mix: now playing ${File(files[idx]).name} (idx=$idx)")
+            }
+        }
+        val (idx, inSec) = mixPlayhead ?: (m.startIndex to m.startOffsetSec)
+
+        if (now - lastHeartbeatMs >= 60_000L) {
+            lastHeartbeatMs = now
+            val streamOpen = lastAudioGetMs > maxOf(lastPrematureCloseMs, lastCompleteCloseMs)
+            val activityAge = if (lastAudioActivityMs > 0L) "${(now - lastAudioActivityMs) / 1000}s" else "never"
+            AudioProcessor.log("Monitor heartbeat (mix): state=$state stream=${posSec}s track=$idx@${inSec}s/${trackDurationSec(files.getOrNull(idx))}s idx=$idx/${files.size} streamOpen=$streamOpen activityAge=$activityAge")
+        }
+
+        if (state == "PLAYING" && posSec > 0) {
+            if (posSec != lastPositionSec) {
+                lastPositionSec = posSec
+                lastPositionChangeAtMs = now
+            } else if (lastPositionChangeAtMs > 0 && now - lastPositionChangeAtMs > STAGNATION_THRESHOLD_MS) {
+                AudioProcessor.log("Monitor: mix position frozen at ${posSec}s for >30s")
+                startMix(sp, idx, inSec, "restart after freeze")
+                return
+            }
+        } else {
+            resetMixWatch()
+        }
+
+        if (state == "PLAYING" && lastPrematureCloseMs > 0L &&
+            lastPrematureCloseMs > lastCompleteCloseMs &&
+            lastPrematureCloseMs != zombieAdvanceFiredForCloseMs &&
+            lastAudioActivityMs <= lastPrematureCloseMs) {
+            val sinceClose = now - lastPrematureCloseMs
+            if (sinceClose in 60_000L..180_000L) {
+                AudioProcessor.log("Monitor: mix PLAYING ${sinceClose / 1000}s after the stream closed, nothing read since")
+                zombieAdvanceFiredForCloseMs = lastPrematureCloseMs
+                startMix(sp, idx, inSec, "restart after silent drop")
+                return
+            }
+        }
+
+        if (prev != "PLAYING" || state != "STOPPED") return
+        when (val end = m.end) {
+            MixEnd.EndOfQueue -> {
+                AudioProcessor.log("Mix: end of queue")
+                queueFiles = emptyList()
+                mix = null
+            }
+            is MixEnd.Disabled -> {
+                AudioProcessor.log("Mix: crossfade switched off — ${File(files[end.index]).name} plays the usual way")
+                mix = null
+                queueIndex = end.index
+                playTrackOnSonos(files[end.index], sp)
+            }
+            is MixEnd.FormatChange -> startMix(sp, end.index, 0, "new audio format")
+            is MixEnd.OpenFailed -> {
+                val next = PlaybackQueue.nextDistinctIndex(files, end.index)
+                if (next < files.size) startMix(sp, next, 0, "skipping unreadable ${File(files[end.index]).name}")
+                else { queueFiles = emptyList(); mix = null }
+            }
+            null -> startMix(sp, idx, inSec, "restart after the stream stopped")
+        }
+    }
+
     /** Advance the queue index and start playing the next file on [sp].
      *  Skips consecutive duplicates of the just-stopped file (the queue arrives
      *  with each track doubled) so a repeatedly-stopping long mix advances to a
@@ -401,7 +550,7 @@ class ApiServer(
             "Monitor: auto-advance ${queueIndex}/${files.size} -> ${File(nextFile).name}" +
                 if (skipped > 0) " (skipped $skipped duplicate(s))" else ""
         )
-        playTrackOnSonos(nextFile, sp)
+        if (crossfadeOn) startMix(sp, queueIndex, 0, "crossfade switched on") else playTrackOnSonos(nextFile, sp)
     }
 
     /** Build the audio URI for [file] and call playUri on [sp]. */
@@ -444,6 +593,7 @@ class ApiServer(
         AudioProcessor.log("Queue CLEARED: $reason")
         queueFiles = emptyList()
         queueSpeakerName = ""
+        mix = null
     }
 
     /** Called by CountingInputStream.close so the monitor can distinguish
@@ -526,6 +676,8 @@ class ApiServer(
         put("eq_active", !eq.bypass)
         put("eq_bands", eq.getBands().size)
         put("eq_version", eq.version)
+        put("crossfade", crossfadeOn)
+        mix?.let { m -> put("mix", JSONObject().put("token", m.token).put("start_index", m.startIndex).put("start_offset_s", m.startOffsetSec).put("end", m.end?.toString() ?: "")) }
     }
 
     override fun serve(session: IHTTPSession): Response {
@@ -618,10 +770,24 @@ class ApiServer(
                         val state = SonosManager.getTransportInfo(sp)
                         val pos = SonosManager.getPositionInfo(sp)
                         val vol = SonosManager.getVolume(sp)
+                        // Crossfade stream: Sonos sees one endless "Aux" track;
+                        // show the real track, its position and length instead.
+                        val m = mix
+                        val inMix = m != null && pos.optString("uri", "").contains("/mix/${m.token}")
+                        if (inMix) {
+                            val (idx, sec) = m!!.timeline.locate(timeStrToSec(pos.optString("position", "0:00:00")).toDouble())
+                                ?.let { it.first to it.second.toInt() } ?: (mixPlayhead ?: (queueIndex to 0))
+                            val file = m.files.getOrNull(idx)
+                            pos.put("track", file?.let { File(it).nameWithoutExtension } ?: "")
+                            pos.put("position", secToTimeStr(sec))
+                            pos.put("duration", secToTimeStr(trackDurationSec(file)))
+                        }
                         jsonResponse(JSONObject().apply {
                             put("state", state)
                             put("position", pos)
                             put("volume", vol)
+                            put("crossfade", crossfadeOn)
+                            if (inMix) put("queue_index", queueIndex)
                         })
                     }
                 }
@@ -629,8 +795,12 @@ class ApiServer(
                 // ── API: POST ──
                 method == Method.POST -> handlePost(session, uri)
 
+                method == Method.GET && uri == "/api/crossfade" ->
+                    jsonResponse(JSONObject().put("enabled", crossfadeOn).put("seconds", CROSSFADE_SEC))
+
                 // ── Audio serving ──
                 method == Method.GET && uri.startsWith("/audio/") -> serveAudio(session, uri)
+                method == Method.GET && uri.startsWith("/mix/") -> serveMix(session, uri)
 
                 // ── Web UI ──
                 method == Method.GET && (uri == "/" || uri == "/index.html") -> serveUi()
@@ -670,6 +840,10 @@ class ApiServer(
                         setServerQueue(speakerName, listOf(filePath), 0)
                     }
 
+                    if (crossfadeOn) {
+                        return jsonResponse(JSONObject().put("success", startMix(sp, queueIndex, 0, "user play")))
+                    }
+                    mix = null
                     val localIp = getLocalIp()
                     val port = listeningPort
                     val encodedPath = java.net.URLEncoder.encode(filePath, "UTF-8").replace("+", "%20")
@@ -691,6 +865,15 @@ class ApiServer(
                     // A user-initiated Stop should disable auto-advance so we
                     // don't immediately re-play the track they just stopped.
                     if (action == "Stop") clearServerQueue("user Stop")
+                    // Crossfade stream: after a long pause the speaker has
+                    // usually hung up; a bare Play would then start the stream
+                    // over. Restart it where the speaker had got to instead.
+                    val m = mix
+                    val streamOpen = lastAudioGetMs > maxOf(lastPrematureCloseMs, lastCompleteCloseMs)
+                    if (action == "Play" && m != null && !streamOpen) {
+                        val (idx, sec) = mixPlayhead ?: (queueIndex to 0)
+                        return jsonResponse(JSONObject().put("success", startMix(sp, idx, sec, "play after the stream closed")))
+                    }
                     val success = SonosManager.transportAction(sp, action)
 
                     // Sonos sometimes 200-OKs a Play command but doesn't
@@ -740,9 +923,20 @@ class ApiServer(
                 val position = data.optString("position")
                 if (sp == null || position.isEmpty()) {
                     jsonResponse(JSONObject().put("error", "Missing speaker or position"), Response.Status.BAD_REQUEST)
+                } else if (mix != null) {
+                    // One continuous stream can't be seeked by Sonos: restart it
+                    // at that point of the current track.
+                    jsonResponse(JSONObject().put("success", startMix(sp, queueIndex, timeStrToSec(position), "seek")))
                 } else {
                     jsonResponse(JSONObject().put("success", SonosManager.seek(sp, position)))
                 }
+            }
+
+            "/api/crossfade" -> {
+                crossfadeOn = data.optBoolean("enabled", crossfadeOn)
+                settings.edit().putBoolean("crossfade", crossfadeOn).apply()
+                AudioProcessor.log("Crossfade ${if (crossfadeOn) "ON" else "OFF"} (from the next track)")
+                jsonResponse(JSONObject().put("enabled", crossfadeOn).put("seconds", CROSSFADE_SEC))
             }
 
             // ── Local playback (Bluetooth / built-in) ──
@@ -1127,6 +1321,50 @@ class ApiServer(
         // with Range requests, and Sonos seeks via UPnP SOAP (not HTTP Range)
         // anyway for music playback.
         return response
+    }
+
+    /**
+     * The crossfade stream: `/mix/<token>.wav` is the current MixSession,
+     * played from its start track and offset, decoded and blended live, sent
+     * chunked (no Content-Length, as the EQ path). Every connection — Sonos
+     * probes a new URI a few times — gets the same, deterministic stream.
+     *
+     * `/mix/preview.wav?f=<path>&f=<path>…` streams those files the same way
+     * without a speaker: for checking the blend on a device (curl + ffmpeg).
+     */
+    private fun serveMix(session: IHTTPSession, uri: String): Response {
+        val token = uri.removePrefix("/mix/").substringBefore(".")
+        val m = if (token == "preview") {
+            val files = session.parameters["f"].orEmpty().filter { resolveAudioFile(it) != null }
+            if (files.isEmpty()) null else MixSession("preview", files, 0, 0)
+        } else {
+            mix?.takeIf { it.token == token }
+        } ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "No such mix")
+
+        val clientIp = session.headers["http-client-ip"] ?: session.headers["remote-addr"] ?: "?"
+        val startTimeMs = System.currentTimeMillis()
+        if (token != "preview") lastAudioGetMs = startTimeMs
+        AudioProcessor.log("/mix GET: $token idx=${m.startIndex} from ${m.startOffsetSec}s range=${session.headers["range"] ?: "-"} client=$clientIp")
+
+        val pipeIn = PipedInputStream(65536)
+        val pipeOut = PipedOutputStream(pipeIn)
+        Thread {
+            val end = AudioProcessor.streamMix(
+                m.files, m.startIndex, m.startOffsetSec * 1_000_000L, CROSSFADE_SEC, eq, m.timeline,
+                keepGoing = { token == "preview" || (crossfadeOn && mix === m) },
+                output = pipeOut,
+            )
+            if (end != null) m.end = end
+            try { pipeOut.close() } catch (_: Exception) {}
+        }.start()
+
+        if (token == "preview") return newChunkedResponse(Response.Status.OK, "audio/wav", pipeIn)
+        val wrapped = CountingInputStream(
+            pipeIn, "mix $token", Long.MAX_VALUE, startTimeMs,
+            onActivity = { lastAudioActivityMs = System.currentTimeMillis() },
+            onClose = { status -> recordAudioCloseType(if (m.end != null) "COMPLETE" else status) },
+        )
+        return newChunkedResponse(Response.Status.OK, "audio/wav", wrapped)
     }
 
     private fun mimeForAudio(file: File): String = when (file.extension.lowercase()) {

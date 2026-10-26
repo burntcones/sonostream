@@ -998,6 +998,11 @@ body::after {
       </div>
       <!-- EQ Section (Parametric EQ with streaming DSP) -->
       <div id="eqSection" style="padding:8px 20px 16px;display:none;">
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px;">
+          <span style="font-size:12px;font-weight:700;letter-spacing:0.5px;text-transform:uppercase;color:var(--text2);">Crossfade</span>
+          <button id="btnCrossfade" style="padding:2px 8px;font-size:10px;border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--text2);cursor:pointer;">OFF</button>
+          <span style="font-size:10px;color:var(--text2);opacity:.7;">blends each track into the next</span>
+        </div>
         <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
           <div style="display:flex;align-items:center;gap:8px;">
             <span style="font-size:12px;font-weight:700;letter-spacing:0.5px;text-transform:uppercase;color:var(--text2);">EQ</span>
@@ -1781,9 +1786,19 @@ async function fetchStatus() {
 
     // Foreign session (Spotify Connect, Sonos app, alarm): Sonos reports full
     // metadata for any source over UPnP — display it, badge it, and leave the
-    // queue indicator alone. Our own stream always contains ":8077/audio/".
+    // queue indicator alone. Our own stream always contains ":8077/audio/"
+    // (one file) or ":8077/mix/" (the crossfade stream).
     const posUri = data.position?.uri || '';
-    const foreign = posUri !== '' && !posUri.includes(':8077/audio/');
+    const foreign = posUri !== '' && !posUri.includes(':8077/audio/') && !posUri.includes(':8077/mix/');
+    // Crossfade stream: the server says which queued track is audible now.
+    if (Number.isInteger(data.queue_index) && data.queue_index !== queueIndex) {
+      queueIndex = data.queue_index;
+      renderUpNext();
+    }
+    if (typeof data.crossfade === 'boolean' && data.crossfade !== crossfadeOn) {
+      crossfadeOn = data.crossfade;
+      updateCrossfadeBtn();
+    }
     if (foreign) {
       const t = data.position?.track || 'External stream';
       const artist = data.position?.artist ? ' — ' + data.position.artist : '';
@@ -2411,6 +2426,26 @@ document.addEventListener('pointerdown', e => {
     closeEqEdit();
   }
 });
+
+// ── Crossfade (blends the end of each track into the next, 8 s) ──
+let crossfadeOn = false;
+function updateCrossfadeBtn() {
+  const b = $('btnCrossfade');
+  b.textContent = crossfadeOn ? 'ON' : 'OFF';
+  b.style.background = crossfadeOn ? 'var(--accent)' : 'var(--surface)';
+  b.style.color = crossfadeOn ? 'var(--on-accent)' : 'var(--text2)';
+}
+$('btnCrossfade').addEventListener('click', async () => {
+  try {
+    const r = await api('POST', '/api/crossfade', { enabled: !crossfadeOn });
+    crossfadeOn = !!r.enabled;
+    updateCrossfadeBtn();
+    showToast(crossfadeOn ? 'Crossfade on — from the next track' : 'Crossfade off — from the next track', 'success');
+  } catch (e) {
+    showToast('Could not change crossfade', 'error');
+  }
+});
+api('GET', '/api/crossfade').then(r => { crossfadeOn = !!r.enabled; updateCrossfadeBtn(); }).catch(() => {});
 
 // ── EQ Button Handlers ──
 $('btnEqBypass').addEventListener('click', async () => {

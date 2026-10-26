@@ -52,6 +52,25 @@ The EQ decode path produces a WAV stream of unknown exact size (MediaCodec outpu
 ### File Area Layout (v2.3.1)
 `.file-area` is a flex column owning `.file-toolbar` (search + sort, fixed) above `.file-list-scroll` (the actual scroller, holds `#fileList`). Folder headers use `position: sticky; top: 0` inside `.file-list-scroll`. Toolbar is OUTSIDE the scroll container, so there's no sticky-positioning gap for ghosted scrolled-past content to bleed through (the v2.3.1 fix). In tablet mode (≥768px) `.file-area` has explicit `height: calc(100vh - 120px)` to anchor the flex-wrap row, plus a 6px drag-handle `.resizer` between file area and player bar that resizes `.player-bar` width 280–720px (persisted to `localStorage.playerBarWidth`).
 
+### Crossfade: Aux Mixes the Queue Itself (v2.3.25)
+**Why:** "songs skip halfway" at several outlets turned out to be content. Three mixes ("Half Drunk Coffee", "Chill beats from space", "Intergalactic Elevator") are cut at exactly 60:00, mid-song, at the source (YouTube Music has them that way). The next mix then starts hard. Decoded length is 60:00.1; Aux/Sonos *display* header estimates of 60:02–60:18.
+**How:** Sonos only crossfades within its own queue, and Aux hands it one URI at a time. So in crossfade mode Aux hands Sonos ONE continuous stream, `/mix/<token>.wav` (chunked WAV, header claims max size ≈ 6.7 h), that it decodes and blends itself:
+- `Crossfade.kt` (pure, unit-tested): `Crossfader` does an equal-power 8 s blend by holding back the last fade-length of output in a ring buffer; that becomes the tail the next track fades in over, so each join shortens the stream by one fade. `TrackTimeline` maps stream seconds to (queue index, seconds in). `runMix` walks the queue with `nextDistinctIndex` and ends on format change, crossfade off, or an unreadable file.
+- `AudioProcessor.streamMix` + `MediaCodecSource` (a duplicated, not shared, copy of the EQ decode loop, so the proven EQ path is untouched) apply the live EQ to the mix.
+- `ApiServer`:
+  - `MixSession` (token, file snapshot, start index + offset, timeline, `end`). `startMix()` (re)starts the stream at any track/second.
+  - The monitor's `checkMix` branch derives `queueIndex` from Sonos's stream position. On STOPPED, a frozen position, or a silent drop it **restarts at the playhead** (never "advance"). STOPPED after `EndOfQueue` ends the queue; after `Disabled` the next track plays the single-file way.
+  - `/api/status` substitutes the real track/position/duration and adds `queue_index`. `/api/seek` and Play-after-the-stream-closed restart the mix.
+  - `isForeignUri` (server + UI) treats `:8077/mix/` as ours. Without that, the monitor would stand down for its own stream.
+- Setting: `aux_settings` pref `crossfade`, **default ON** (owner's call: all outlets at once). Toggle is in the UI above the EQ, and `GET/POST /api/crossfade`.
+- `/mix/preview.wav?f=<path>&f=<path>` streams files through the mixer without a speaker. Verified on an emulator: `curl` + ffmpeg on the real HDC tail + next head gave 51.95 s = 30+30−8, with the blend at 22–30 s.
+
+**Trade-offs, unverified on a real Sonos at release:**
+- The stream is ~1.4 Mbps PCM vs ~160 kbps MP3 (weak-WiFi risk, e.g. Sunset Way).
+- The speaker no longer holds ~40 min of read-ahead, so a frozen tablet (USQ 37 min, 2026-10-21) means silence within seconds-minutes.
+- Pause long enough for Sonos to hang up, then Play: handled by restarting at the playhead. A Sonos-initiated reconnect to an old token replays from that session's start (edge case).
+- Watch the `Mix:` / `Monitor heartbeat (mix)` / `/mix GET` lines in dumps.
+
 ### Mid-Song Restart After a Tablet Freeze + Duplicate-Folder Double Play (fixed v2.3.24)
 - **Auto-resume restarted a mix the speaker was still playing.** BC USQ 2026-10-21 16:05: Android froze the tablet's process for 37 min (no log lines at all). Sonos kept about 45–50 MB of read-ahead buffered (roughly 40 min at 160 kbps), so it played on. On wake, the 37-min-stale `lastOk` tripped `checkSpeakerUnreachable`. Re-discovery found the speaker at the **same** IP, and `autoResumeCurrentTrack` re-issued `SetAVTransportURI`, restarting a 5 h mix at 0:00, 3 h in. To listeners, a song cut mid-way. Fix: `Diagnostics.alreadyPlaying(state, speakerUri, wantUri)`. Auto-resume first reads `GetTransportInfo` + `GetPositionInfo`'s TrackURI and skips the restart if the speaker is PLAYING/TRANSITIONING exactly `audioUriFor(current)` (log: `still playing … — not restarting`). Sonos echoes TrackURI with URLEncoder's exact encoding (verified from dumps: `%27 %2C %28 %29`). A network change still restarts, because the speaker's URL then carries the tablet's old IP. The *cause* of the freeze is the tablet's battery management; the remedy is device settings (`docs/IOI-tablet-settings.md`).
 - **Every mix played twice.** The queue's "duplicates" are really 2–3 copies of the music folder on the tablet (`BC LOFI/BC LOFI/X.mp3`, `BC LOFI/BC LOFI/BC LOFI/X.mp3`, `BC LOFI (1)/…`). `PlaybackQueue.nextDistinctIndex` compared full paths, so University Hall and IOI played each hour-long mix back-to-back twice. It now compares file **names**.
@@ -138,7 +157,7 @@ export ANDROID_HOME="$HOME/Library/Android/sdk"
 - Repo: github.com/burntcones/sonostream (public)
 - `gh` CLI is authenticated as `burntcones`
 - OTA manifest: `update.json` in repo root (raw URL: `https://raw.githubusercontent.com/burntcones/sonostream/main/update.json`)
-- Current version: versionCode 46, versionName 2.3.24
+- Current version: versionCode 47, versionName 2.3.25
 
 ## OTA Update Workflow
 1. Bump `versionCode` and `versionName` in `app/build.gradle`
@@ -203,7 +222,9 @@ curl http://<tablet-ip>:8077/api/debug > aux-debug.json
 | POST | `/api/play` | Play file on Sonos speaker. Body: `{speaker, file, queue?, queue_index?}` — queue array enables server-side auto-advance |
 | POST | `/api/control` | Transport control (Play/Pause/Stop). Stop clears server queue. Play triggers a 5 s post-Play state verifier (re-issues Play once if Sonos didn't transition) |
 | POST | `/api/volume` | Set Sonos speaker volume |
-| POST | `/api/seek` | Seek to position |
+| POST | `/api/seek` | Seek to position (crossfade mode: restarts the mix at that point) |
+| GET/POST | `/api/crossfade` | Crossfade setting `{enabled, seconds}` (v2.3.25, default on) |
+| GET | `/mix/<token>.wav` | The continuous crossfade stream handed to Sonos; `/mix/preview.wav?f=…&f=…` mixes given files without a speaker |
 | POST | `/api/eq` | Set all EQ bands |
 | POST | `/api/eq/band` | Add/remove/update single band |
 | POST | `/api/eq/bypass` | Toggle EQ bypass |

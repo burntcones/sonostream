@@ -114,4 +114,10 @@ class NetworkChangeTest {
         assertFalse(Diagnostics.isForeignUri("http://192.168.1.111:8077/audio/%2Fstorage%2Femulated%2F0%2FMusic%2Fa.mp3"))
         assertFalse(Diagnostics.isForeignUri(""))   // no session at all
     }
+
+    @Test fun ourCrossfadeStreamIsNotForeign() {
+        // Crossfade mode hands Sonos one continuous stream at /mix/; standing
+        // down for it would switch off every recovery path while we play.
+        assertFalse(Diagnostics.isForeignUri("http://192.168.1.111:8077/mix/k3x9.wav"))
+    }
 }
