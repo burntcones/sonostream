@@ -1,6 +1,6 @@
 {
-  "versionCode": 46,
-  "versionName": "2.3.24",
-  "apkUrl": "https://github.com/burntcones/sonostream/releases/download/v2.3.24/aux.apk",
-  "releaseNotes": "Fixes songs cutting off mid-way: if the tablet briefly freezes, Aux no longer restarts a mix the speaker is still playing. Also stops each mix playing twice in a row when the tablet has duplicate copies of the music folder."
+  "versionCode": 47,
+  "versionName": "2.3.25",
+  "apkUrl": "https://github.com/burntcones/sonostream/releases/download/v2.3.25/aux.apk",
+  "releaseNotes": "Crossfade: tracks now blend smoothly into each other (8 seconds) instead of switching abruptly, so no more songs cutting off mid-way between mixes. It's on by default; there's a Crossfade switch above the EQ if you ever need to turn it off."
 }
