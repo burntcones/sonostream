@@ -59,8 +59,10 @@ The EQ decode path produces a WAV stream of unknown exact size (MediaCodec outpu
 - The queue speaker is tracked by **UUID** (`queueSpeakerUuid`, `SpeakerGroups.find`) because the name changes with the group ("IOI" ↔ "IOI + IOI 2"). Before this, a group change mid-play made every monitor lookup miss.
 - `/api/volume` on a group sets the same level on every unit (`groupUnits`, satellites excluded). Sonos volume is per speaker.
 - Saved selection stores the room names of group members too. If the group breaks up, both rooms are re-ticked on restore, and the next play regroups them.
-- Unverified on real hardware at release. Watch for `Group: joining … / join … result / Group: <name> members=[…]` lines.
-- **Open:** a group that breaks up mid-play is NOT re-joined until someone taps play (or the app restarts and staff tap play). Why IOI refused the mix URI is still unproven; it might have been the missing partner.
+- Confirmed on site at IOI (2026-12-11): the speakers play in sync. Log lines: `Group: joining … / join … result / Group: <name> members=[…]`.
+- **Auto re-join (v2.3.28):** `/api/play` records `wantedGroup`, the units of every selected speaker plus the target's group, and it is cleared with the queue. Once a minute while a queue is active and no foreign session is playing, `checkGroupIntact` reads the coordinator's group via `SonosManager.currentGroupMembers`. That call is a read-only ZGT query (`ZoneGroups.membersOf`) and does NOT touch `speakers`, so the UI's polled name stays put. For each missing member it runs a silent `isReachable` probe of port 1400, then `joinUnit`. Logs: `Monitor: X left the group — will re-join it when it's back` (once) and `Monitor: re-joined X to Y`. A failed join backs off 5 min. Known ceiling: it retries the member's last-discovered IP, so a member that returns on a new IP rejoins on the next play. It also pulls back a member that staff deliberately split off in the Sonos app (intended: staff shouldn't use it).
+- Why IOI refused the mix URI is still unproven; it might have been the missing partner.
+- **Testing gotcha:** when this Mac is on a cafe's WiFi, the `CoreTillTablet` emulator DISCOVERS THE REAL SPEAKERS (it found "IOI + IOI 2" on 2026-12-11). Smoke tests against the emulator must be read-only: no play, volume or control POSTs.
 
 ### Crossfade: Aux Mixes the Queue Itself (v2.3.25)
 **Why:** "songs skip halfway" at several outlets turned out to be content. Three mixes ("Half Drunk Coffee", "Chill beats from space", "Intergalactic Elevator") are cut at exactly 60:00, mid-song, at the source (YouTube Music has them that way). The next mix then starts hard. Decoded length is 60:00.1; Aux/Sonos *display* header estimates of 60:02–60:18.
@@ -167,7 +169,7 @@ export ANDROID_HOME="$HOME/Library/Android/sdk"
 - Repo: github.com/burntcones/sonostream (public)
 - `gh` CLI is authenticated as `burntcones`
 - OTA manifest: `update.json` in repo root (raw URL: `https://raw.githubusercontent.com/burntcones/sonostream/main/update.json`)
-- Current version: versionCode 49, versionName 2.3.27
+- Current version: versionCode 50, versionName 2.3.28
 
 ## OTA Update Workflow
 1. Bump `versionCode` and `versionName` in `app/build.gradle`

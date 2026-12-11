@@ -532,14 +532,7 @@ object SonosManager {
         val coord = SpeakerGroups.pickCoordinator(selected) ?: return null
         val joiners = SpeakerGroups.toJoin(selected, coord)
         if (joiners.isEmpty()) return coord
-        val joined = joiners.filter { member ->
-            val uri = SpeakerGroups.joinUri(coord)
-            logSoap("Group: joining ${member.name} to ${coord.name} ($uri)")
-            val (status, data) = soap(member, member.controlUrl, AVT, "SetAVTransportURI",
-                "<InstanceID>0</InstanceID><CurrentURI>$uri</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>")
-            logSoap("Group: join ${member.name} result: status=$status" + if (status != 200) " body=${data.take(400)} [${speakerCtx(member)}]" else "")
-            status == 200
-        }
+        val joined = joiners.filter { joinUnit(it, coord) }
         // Sonos updates its topology a moment after the join; wait for it so
         // the UI and the queue pick up the group's new name ("IOI + IOI 2").
         var entry: SonosSpeaker? = null
@@ -551,6 +544,38 @@ object SonosManager {
         }
         logSoap("Group: ${entry?.name ?: coord.name} members=${entry?.groupMembers} (${joined.size}/${joiners.size} joined)")
         return entry ?: coord
+    }
+
+    /** Make [member] follow [coord] (SoCo's `join()`). */
+    fun joinUnit(member: SonosSpeaker, coord: SonosSpeaker): Boolean {
+        val uri = SpeakerGroups.joinUri(coord)
+        logSoap("Group: joining ${member.name} to ${coord.name} ($uri)")
+        val (status, data) = soap(member, member.controlUrl, AVT, "SetAVTransportURI",
+            "<InstanceID>0</InstanceID><CurrentURI>$uri</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>")
+        logSoap("Group: join ${member.name} result: status=$status" + if (status != 200) " body=${data.take(400)} [${speakerCtx(member)}]" else "")
+        return status == 200
+    }
+
+    /** Quick, silent check that [sp] answers on its Sonos port — so the
+     *  monitor doesn't log a failed join every minute while it's unplugged. */
+    fun isReachable(sp: SonosSpeaker): Boolean = try {
+        Socket().use { s ->
+            try { wifiNet?.bindSocket(s) } catch (_: Exception) { /* stale handle: default route */ }
+            s.connect(InetSocketAddress(sp.ip, sp.port), 800)
+            true
+        }
+    } catch (_: Exception) { false }
+
+    /** UUIDs currently in [coord]'s group, read from the topology; null when
+     *  the query fails or [coord] isn't leading a group. Read-only: it does not
+     *  touch `speakers`, so names the UI is polling stay put. */
+    fun currentGroupMembers(coord: SonosSpeaker): Set<String>? {
+        val (status, data) = soap(coord, "/ZoneGroupTopology/Control",
+            "urn:schemas-upnp-org:service:ZoneGroupTopology:1", "GetZoneGroupState", "")
+        if (status != 200) return null
+        val m = Pattern.compile("<ZoneGroupState>(.*?)</ZoneGroupState>", Pattern.DOTALL).matcher(data)
+        if (!m.find()) return null
+        return ZoneGroups.membersOf(unescapeXml(m.group(1)!!), coord.uuid)
     }
 
     private fun resolveGroups(discovered: Map<String, SonosSpeaker>): MutableMap<String, SonosSpeaker> {

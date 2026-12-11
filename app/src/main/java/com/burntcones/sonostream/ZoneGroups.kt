@@ -39,4 +39,21 @@ object ZoneGroups {
      */
     fun effectiveSatellites(fresh: Set<String>, persisted: Set<String>): Set<String> =
         if (fresh.isNotEmpty()) fresh else persisted
+
+    /**
+     * UUIDs of the members (not satellites) of the group led by
+     * [coordinatorUuid], or null when no group in [stateXml] has that
+     * coordinator. Used by the monitor to spot a member that fell out of the
+     * group (power cut at IOI, 2026-12-11) so it can be re-joined.
+     */
+    fun membersOf(stateXml: String, coordinatorUuid: String): Set<String>? {
+        val group = Regex("<ZoneGroup\\b([^>]*)>(.*?)</ZoneGroup>", RegexOption.DOT_MATCHES_ALL)
+            .findAll(stateXml)
+            .firstOrNull { Regex("\\bCoordinator=\"([^\"]+)\"").find(it.groupValues[1])?.groupValues?.get(1) == coordinatorUuid }
+            ?: return null
+        return Regex("<ZoneGroupMember\\b[^>]*\\bUUID=\"([^\"]+)\"")
+            .findAll(group.groupValues[2])
+            .map { it.groupValues[1] }
+            .toSet()
+    }
 }

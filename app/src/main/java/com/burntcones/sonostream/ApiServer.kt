@@ -116,6 +116,7 @@ class ApiServer(
                     checkNetworkChanged()
                     checkNoUsableSpeakers()
                     checkSpeakerUnreachable()
+                    checkGroupIntact()
                     checkPlaybackForAutoAdvance()
                 } catch (e: InterruptedException) {
                     break
@@ -187,6 +188,48 @@ class ApiServer(
             autoResumeCurrentTrack("speaker unreachable")
         } catch (e: Exception) {
             AudioProcessor.log("Monitor: unreachable re-discovery failed — ${e.message}")
+        }
+    }
+
+    /** The speakers the current queue should be playing on together (set at
+     *  play time). Empty or one speaker = nothing to keep together. */
+    @Volatile private var wantedGroup: List<SonosSpeaker> = emptyList()
+    @Volatile private var lastGroupCheckMs: Long = 0L
+    private val GROUP_CHECK_INTERVAL_MS = 60_000L
+    private val GROUP_JOIN_RETRY_MS = 5 * 60_000L
+    private val groupGoneLogged = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val groupJoinRetryAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    /**
+     * Put a speaker that fell out of the group back in, without anyone touching
+     * the tablet. IOI, 2026-12-11: a power cut dropped "IOI 2" out of its
+     * group; it came back as a separate room and stayed silent until someone
+     * noticed. Once a minute while music is queued, read the coordinator's
+     * group and re-join any wanted speaker that's missing and answering again.
+     */
+    private fun checkGroupIntact() {
+        val wanted = wantedGroup
+        if (wanted.size < 2 || queueFiles.isEmpty() || foreignSessionActive) return
+        val now = System.currentTimeMillis()
+        if (now - lastGroupCheckMs < GROUP_CHECK_INTERVAL_MS) return
+        lastGroupCheckMs = now
+        val coord = queueSpeaker() ?: return
+        val current = SonosManager.currentGroupMembers(coord) ?: return
+        for (member in SpeakerGroups.missing(wanted, current)) {
+            // ponytail: retries the IP from the last discovery; a member that
+            // comes back on a NEW IP rejoins on the next play (which regroups).
+            if (!SonosManager.isReachable(member)) {
+                if (groupGoneLogged.add(member.uuid)) AudioProcessor.log("Monitor: ${member.name} left the group — will re-join it when it's back")
+                continue
+            }
+            if (now < (groupJoinRetryAt[member.uuid] ?: 0L)) continue
+            if (SonosManager.joinUnit(member, coord)) {
+                groupGoneLogged.remove(member.uuid)
+                groupJoinRetryAt.remove(member.uuid)
+                AudioProcessor.log("Monitor: re-joined ${member.name} to ${coord.name}")
+            } else {
+                groupJoinRetryAt[member.uuid] = now + GROUP_JOIN_RETRY_MS
+            }
         }
     }
 
@@ -599,6 +642,7 @@ class ApiServer(
         queueFiles = emptyList()
         queueSpeakerName = ""
         queueSpeakerUuid = ""
+        wantedGroup = emptyList()
         mix = null
     }
 
@@ -838,11 +882,16 @@ class ApiServer(
                 // Several speakers ticked: join them into one Sonos group so
                 // they play in sync, then play through its coordinator.
                 val groupArr = data.optJSONArray("group")
+                var selected = emptyList<SonosSpeaker>()
                 if (groupArr != null && groupArr.length() > 1 && filePath.isNotEmpty()) {
-                    val selected = (0 until groupArr.length()).mapNotNull { SonosManager.speakers[groupArr.getString(it)] }
+                    selected = (0 until groupArr.length()).mapNotNull { SonosManager.speakers[groupArr.getString(it)] }
                     SonosManager.groupTogether(selected)?.let { target = it; speakerName = it.name }
                 }
                 val sp = target
+                if (sp != null) {
+                    // Everything that should play together, for checkGroupIntact.
+                    wantedGroup = (selected + sp).flatMap { SonosManager.groupUnits(it) }.distinctBy { it.uuid }
+                }
                 if (sp == null || filePath.isEmpty()) {
                     jsonResponse(JSONObject().put("error", "Missing speaker or file"), Response.Status.BAD_REQUEST)
                 } else {

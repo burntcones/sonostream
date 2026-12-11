@@ -30,6 +30,11 @@ object SpeakerGroups {
     fun isFormed(entry: SonosSpeaker?, joined: List<SonosSpeaker>): Boolean =
         entry != null && entry.groupMemberUuids.containsAll(joined.map { it.uuid })
 
+    /** Speakers of a wanted group that are not in it right now. A
+     *  single-speaker "group" never pulls anything in. */
+    fun missing(wanted: List<SonosSpeaker>, current: Set<String>): List<SonosSpeaker> =
+        if (wanted.size < 2) emptyList() else wanted.filter { it.uuid !in current }
+
     /** Look a speaker up by UUID first: its name changes whenever its group
      *  does ("IOI" <-> "IOI + IOI 2"), its UUID never does. */
     fun find(speakers: Map<String, SonosSpeaker>, uuid: String, name: String): SonosSpeaker? =

@@ -67,6 +67,49 @@ class SpeakerGroupsTest {
         assertEquals("IOI", SpeakerGroups.find(dissolved, "RINCON_A", "IOI + IOI 2")?.name)
     }
 
+    // ── Auto re-join (v2.3.28): a power cut drops a member out of the group ──
+
+    /** IOI after the power cut: IOI 2 back on the network but in its own group. */
+    private val brokenXml = """
+        <ZoneGroupState><ZoneGroups>
+          <ZoneGroup Coordinator="RINCON_A" ID="RINCON_A:5"><ZoneGroupMember UUID="RINCON_A" ZoneName="IOI"/></ZoneGroup>
+          <ZoneGroup ID="RINCON_B:9" Coordinator="RINCON_B"><ZoneGroupMember UUID="RINCON_B" ZoneName="IOI 2"/></ZoneGroup>
+        </ZoneGroups></ZoneGroupState>
+    """.trimIndent()
+
+    private val intactXml = """
+        <ZoneGroups><ZoneGroup Coordinator="RINCON_A" ID="RINCON_A:6">
+          <ZoneGroupMember UUID="RINCON_A" ZoneName="IOI"/>
+          <ZoneGroupMember UUID="RINCON_B" ZoneName="IOI 2"></ZoneGroupMember>
+        </ZoneGroup></ZoneGroups>
+    """.trimIndent()
+
+    @Test fun readsTheCoordinatorsCurrentMembers() {
+        assertEquals(setOf("RINCON_A"), ZoneGroups.membersOf(brokenXml, "RINCON_A"))
+        assertEquals(setOf("RINCON_B"), ZoneGroups.membersOf(brokenXml, "RINCON_B"))
+        assertEquals(setOf("RINCON_A", "RINCON_B"), ZoneGroups.membersOf(intactXml, "RINCON_A"))
+    }
+
+    @Test fun satellitesAreNotMembers() {
+        val pair = """<ZoneGroups><ZoneGroup Coordinator="RINCON_P" ID="x"><ZoneGroupMember UUID="RINCON_P" ZoneName="P"><Satellite UUID="RINCON_S" ZoneName="P"/></ZoneGroupMember></ZoneGroup></ZoneGroups>"""
+        assertEquals(setOf("RINCON_P"), ZoneGroups.membersOf(pair, "RINCON_P"))
+    }
+
+    /** Coordinator not leading any group (it joined someone else, or the
+     *  answer was garbage): unknown, so the monitor does nothing. */
+    @Test fun unknownCoordinatorIsNull() {
+        assertNull(ZoneGroups.membersOf(brokenXml, "RINCON_GONE"))
+        assertNull(ZoneGroups.membersOf("", "RINCON_A"))
+    }
+
+    @Test fun missingMembersAreTheWantedOnesNotInTheGroup() {
+        val wanted = listOf(ioi, ioi2)
+        assertEquals(listOf("RINCON_B"), SpeakerGroups.missing(wanted, setOf("RINCON_A")).map { it.uuid })
+        assertEquals(emptyList<String>(), SpeakerGroups.missing(wanted, setOf("RINCON_A", "RINCON_B")).map { it.uuid })
+        // A speaker that isn't part of a wanted group is never pulled in.
+        assertEquals(emptyList<String>(), SpeakerGroups.missing(listOf(ioi), setOf("RINCON_A")).map { it.uuid })
+    }
+
     @Test fun fallsBackToNameWithoutUuid() {
         val m = mapOf("IOI" to ioi)
         assertEquals("IOI", SpeakerGroups.find(m, "", "IOI")?.name)
