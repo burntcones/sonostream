@@ -1,6 +1,6 @@
 {
-  "versionCode": 49,
-  "versionName": "2.3.27",
-  "apkUrl": "https://github.com/burntcones/sonostream/releases/download/v2.3.27/aux.apk",
-  "releaseNotes": "Fixes the 'Lost connection to speaker' warning that kept popping up when two speakers are grouped (music was never actually affected)."
+  "versionCode": 50,
+  "versionName": "2.3.28",
+  "apkUrl": "https://github.com/burntcones/sonostream/releases/download/v2.3.28/aux.apk",
+  "releaseNotes": "If a grouped speaker loses power or drops off the WiFi, Aux now puts it back in the group by itself as soon as it's back — no need to tap anything."
 }
