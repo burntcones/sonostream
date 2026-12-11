@@ -1,6 +1,6 @@
 {
-  "versionCode": 47,
-  "versionName": "2.3.25",
-  "apkUrl": "https://github.com/burntcones/sonostream/releases/download/v2.3.25/aux.apk",
-  "releaseNotes": "Crossfade: tracks now blend smoothly into each other (8 seconds) instead of switching abruptly, so no more songs cutting off mid-way between mixes. It's on by default; there's a Crossfade switch above the EQ if you ever need to turn it off."
+  "versionCode": 48,
+  "versionName": "2.3.26",
+  "apkUrl": "https://github.com/burntcones/sonostream/releases/download/v2.3.26/aux.apk",
+  "releaseNotes": "When you tick more than one speaker, Aux now groups them itself so they play in perfect sync — no Sonos app needed. The volume knob moves every speaker in the group."
 }
