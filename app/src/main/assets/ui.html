@@ -1153,7 +1153,11 @@ const SPEAKER_KEY = 'auxSelectedSpeakers';
 
 function saveSpeakerChoice() {
   try {
-    localStorage.setItem(SPEAKER_KEY, JSON.stringify(selectedSpeakers.map(s => s.name)));
+    // Room names of every speaker in each chosen group too, so if the group
+    // breaks up (a speaker lost power) both rooms are re-ticked and the next
+    // play joins them again.
+    const names = selectedSpeakers.flatMap(s => [s.name, ...(s.group_members || [])]);
+    localStorage.setItem(SPEAKER_KEY, JSON.stringify([...new Set(names)]));
   } catch (e) { /* private mode / quota — selection just won't persist */ }
 }
 
@@ -1163,13 +1167,28 @@ function restoreSpeakerChoice() {
   let names = [];
   try { names = JSON.parse(localStorage.getItem(SPEAKER_KEY) || '[]'); } catch (e) { return; }
   if (!Array.isArray(names) || !names.length) return;
-  const matched = speakers.filter(s => names.includes(s.name));
+  const matched = speakers.filter(s => names.includes(s.name) || (s.group_members || []).some(m => names.includes(m)));
   if (matched.length) {
     selectedSpeakers = matched;
     renderSpeakerList();
     renderVolumeControls();
     fetchStatus();
   }
+}
+
+/** After the server groups the ticked speakers, show and select the group
+ *  ("IOI + IOI 2") in place of the separate rooms. */
+async function adoptGroup(name) {
+  try {
+    const data = await api('GET', '/api/speakers');
+    speakers = data.speakers || [];
+    const g = speakers.find(s => s.name === name);
+    if (g) selectedSpeakers = [...selectedSpeakers.filter(isLocalSpeaker), g];
+    saveSpeakerChoice();
+    updateSpeakerBar();
+    renderSpeakerList();
+    renderVolumeControls();
+  } catch (e) { /* list refreshes on the next Rescan */ }
 }
 
 async function loadSpeakers() {
@@ -1484,7 +1503,16 @@ async function playFile(path, buildQueue = true) {
     // WebView's JS timers are throttled, which was the cause of long silent
     // gaps between tracks.
     if (sonos.length > 1) {
-      result = await api('POST', '/api/play-multi', { speakers: sonos.map(s => s.name), file: path });
+      // The server joins them into one Sonos group (the only way Sonos keeps
+      // speakers in sync) and plays through its coordinator.
+      result = await api('POST', '/api/play', {
+        speaker: sonos[0].name,
+        group: sonos.map(s => s.name),
+        file: path,
+        queue: queue.map(f => f.path),
+        queue_index: queueIndex,
+      });
+      if (result && result.speaker) await adoptGroup(result.speaker);
     } else if (sonos.length === 1) {
       result = await api('POST', '/api/play', {
         speaker: sonos[0].name,
@@ -2166,7 +2194,8 @@ async function applyEqToSpeaker() {
   if (!sonos.length) return;
   try {
     if (sonos.length > 1) {
-      await api('POST', '/api/play-multi', { speakers: sonos.map(s => s.name), file: currentFile });
+      const r = await api('POST', '/api/play', { speaker: sonos[0].name, group: sonos.map(s => s.name), file: currentFile });
+      if (r && r.speaker) await adoptGroup(r.speaker);
     } else {
       await api('POST', '/api/play', { speaker: sonos[0].name, file: currentFile });
     }

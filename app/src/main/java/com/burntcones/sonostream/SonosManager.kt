@@ -35,7 +35,8 @@ data class SonosSpeaker(
     val uuid: String = "",
     val isCoordinator: Boolean = true,
     val groupMembers: List<String> = emptyList(),
-    val groupId: String = ""
+    val groupId: String = "",
+    val groupMemberUuids: List<String> = emptyList()
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("name", name)
@@ -495,9 +496,61 @@ object SonosManager {
         }
 
         // Resolve groups
+        lastFound = found.toMap()
         val grouped = resolveGroups(found)
         speakers = grouped
         return grouped
+    }
+
+    /** Every unit the last discovery found, with its own room name — group
+     *  members included, which `speakers` hides behind their coordinator.
+     *  Lets [regroup] re-read the topology without a 4 s SSDP scan. */
+    @Volatile private var lastFound: Map<String, SonosSpeaker> = emptyMap()
+
+    /** Re-read the group topology for the speakers already found. */
+    private fun regroup() {
+        if (lastFound.isEmpty() || !discoverInFlight.compareAndSet(false, true)) return
+        try {
+            val grouped = resolveGroups(lastFound)
+            if (grouped.isNotEmpty()) speakers = grouped
+        } finally {
+            discoverInFlight.set(false)
+        }
+    }
+
+    /** The units in [sp]'s group (itself included), for per-speaker commands. */
+    fun groupUnits(sp: SonosSpeaker): List<SonosSpeaker> =
+        sp.groupMemberUuids.mapNotNull { u -> lastFound.values.firstOrNull { it.uuid == u } }
+            .filter { it.uuid !in knownSatellites }
+            .ifEmpty { listOf(sp) }
+
+    /**
+     * Join [selected] into one Sonos group so they play in sync, and return the
+     * coordinator's (renamed) entry to play through. See [SpeakerGroups].
+     */
+    fun groupTogether(selected: List<SonosSpeaker>): SonosSpeaker? {
+        val coord = SpeakerGroups.pickCoordinator(selected) ?: return null
+        val joiners = SpeakerGroups.toJoin(selected, coord)
+        if (joiners.isEmpty()) return coord
+        val joined = joiners.filter { member ->
+            val uri = SpeakerGroups.joinUri(coord)
+            logSoap("Group: joining ${member.name} to ${coord.name} ($uri)")
+            val (status, data) = soap(member, member.controlUrl, AVT, "SetAVTransportURI",
+                "<InstanceID>0</InstanceID><CurrentURI>$uri</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>")
+            logSoap("Group: join ${member.name} result: status=$status" + if (status != 200) " body=${data.take(400)} [${speakerCtx(member)}]" else "")
+            status == 200
+        }
+        // Sonos updates its topology a moment after the join; wait for it so
+        // the UI and the queue pick up the group's new name ("IOI + IOI 2").
+        var entry: SonosSpeaker? = null
+        for (attempt in 1..4) {
+            regroup()
+            entry = speakers.values.firstOrNull { it.uuid == coord.uuid }
+            if (SpeakerGroups.isFormed(entry, joined)) break
+            Thread.sleep(500)
+        }
+        logSoap("Group: ${entry?.name ?: coord.name} members=${entry?.groupMembers} (${joined.size}/${joiners.size} joined)")
+        return entry ?: coord
     }
 
     private fun resolveGroups(discovered: Map<String, SonosSpeaker>): MutableMap<String, SonosSpeaker> {
@@ -554,6 +607,7 @@ object SonosManager {
 
                 val members = group.childNodes
                 val memberNames = mutableListOf<String>()
+                val memberUuids = mutableListOf<String>()
                 var coordinatorSpeaker: SonosSpeaker? = null
 
                 for (m in 0 until members.length) {
@@ -569,6 +623,7 @@ object SonosManager {
                         coordinatorSpeaker = matchedSpeaker
                     }
                     memberNames.add(memberName)
+                    memberUuids.add(memberUuid)
                 }
 
                 if (coordinatorSpeaker != null) {
@@ -584,7 +639,8 @@ object SonosManager {
                         name = displayName,
                         isCoordinator = true,
                         groupMembers = memberNames,
-                        groupId = groupId
+                        groupId = groupId,
+                        groupMemberUuids = memberUuids
                     )
                 }
             }

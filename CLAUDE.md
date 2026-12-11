@@ -52,6 +52,16 @@ The EQ decode path produces a WAV stream of unknown exact size (MediaCodec outpu
 ### File Area Layout (v2.3.1)
 `.file-area` is a flex column owning `.file-toolbar` (search + sort, fixed) above `.file-list-scroll` (the actual scroller, holds `#fileList`). Folder headers use `position: sticky; top: 0` inside `.file-list-scroll`. Toolbar is OUTSIDE the scroll container, so there's no sticky-positioning gap for ghosted scrolled-past content to bleed through (the v2.3.1 fix). In tablet mode (≥768px) `.file-area` has explicit `height: calc(100vh - 120px)` to anchor the flex-wrap row, plus a 6px drag-handle `.resizer` between file area and player bar that resizes `.player-bar` width 280–720px (persisted to `localStorage.playerBarWidth`).
 
+### Aux Groups Speakers Itself (v2.3.26)
+**Why:** IOI, 2026-12-11. The second Era 100 ("IOI 2") had dropped off the network. While it was gone, the remaining speaker refused every crossfade `/mix/…wav` URI with **UPnP 1023** (91 of 91 attempts over 24 h; single-file `/audio/` play worked; Paragon's Era 100s accept mix URIs). A power cycle brought IOI 2 back as a **separate room**. Staff ticked both, and `/api/play-multi` sent the file to each speaker independently, so they played badly out of sync with no auto-advance. The owner's rule: staff must never need the Sonos app.
+**How:**
+- UI: 2+ Sonos speakers ticked → `/api/play` with `group: [names]` (play-multi is no longer used for Sonos). The server calls `SonosManager.groupTogether`. It picks the coordinator (`SpeakerGroups.pickCoordinator`: an existing group keeps its coordinator, else the first ticked), then joins each member with `SetAVTransportURI x-rincon:<coordUuid>` (SoCo's `join()`). Then it re-reads the topology via `regroup()`, which runs `resolveGroups` on `lastFound` (no SSDP) and polls ≤4×500 ms until the members show. Then it plays through the coordinator on the normal single-speaker path: queue, monitor, crossfade. The response carries the group's new name, and the UI's `adoptGroup` selects that one entry.
+- The queue speaker is tracked by **UUID** (`queueSpeakerUuid`, `SpeakerGroups.find`) because the name changes with the group ("IOI" ↔ "IOI + IOI 2"). Before this, a group change mid-play made every monitor lookup miss.
+- `/api/volume` on a group sets the same level on every unit (`groupUnits`, satellites excluded). Sonos volume is per speaker.
+- Saved selection stores the room names of group members too. If the group breaks up, both rooms are re-ticked on restore, and the next play regroups them.
+- Unverified on real hardware at release. Watch for `Group: joining … / join … result / Group: <name> members=[…]` lines.
+- **Open:** a group that breaks up mid-play is NOT re-joined until someone taps play (or the app restarts and staff tap play). Why IOI refused the mix URI is still unproven; it might have been the missing partner.
+
 ### Crossfade: Aux Mixes the Queue Itself (v2.3.25)
 **Why:** "songs skip halfway" at several outlets turned out to be content. Three mixes ("Half Drunk Coffee", "Chill beats from space", "Intergalactic Elevator") are cut at exactly 60:00, mid-song, at the source (YouTube Music has them that way). The next mix then starts hard. Decoded length is 60:00.1; Aux/Sonos *display* header estimates of 60:02–60:18.
 **How:** Sonos only crossfades within its own queue, and Aux hands it one URI at a time. So in crossfade mode Aux hands Sonos ONE continuous stream, `/mix/<token>.wav` (chunked WAV, header claims max size ≈ 6.7 h), that it decodes and blends itself:
@@ -157,7 +167,7 @@ export ANDROID_HOME="$HOME/Library/Android/sdk"
 - Repo: github.com/burntcones/sonostream (public)
 - `gh` CLI is authenticated as `burntcones`
 - OTA manifest: `update.json` in repo root (raw URL: `https://raw.githubusercontent.com/burntcones/sonostream/main/update.json`)
-- Current version: versionCode 47, versionName 2.3.25
+- Current version: versionCode 48, versionName 2.3.26
 
 ## OTA Update Workflow
 1. Bump `versionCode` and `versionName` in `app/build.gradle`
@@ -198,6 +208,7 @@ curl http://<tablet-ip>:8077/api/debug > aux-debug.json
 | `LocalPlayer.kt` | AudioTrack + MediaCodec decode with live EQ for BT/built-in audio |
 | `UpdateChecker.kt` | Fetches update.json from GitHub via internet-capable network, downloads APK, triggers install. Network helpers (`openConnection`/`findInternetNetwork`) are `internal` so `RemoteCommandPoller` reuses them |
 | `RemoteCommandPoller.kt` | On-demand remote log pull: polls Vercel relay `/api/cmd` every ~90 s, pushes `ApiServer.debugJson()` dump to `/api/logs` when a nonce is set. Also auto-pushes a snapshot to `/api/snapshot` every ~15 min (v2.3.14 safety-net). `RemoteLog` holds pure helpers (`deviceKey`, `shouldUpload`, `shouldSnapshot`). Started/stopped by `StreamerService`. No secret in APK |
+| `SpeakerGroups.kt` | Pure helpers for Aux-side speaker grouping (v2.3.26): coordinator choice, who to join (`x-rincon:`), group-formed check, UUID-first speaker lookup that survives group renames. Unit-tested |
 | `PlaybackQueue.kt` | Pure server-side queue helper. `nextDistinctIndex` skips consecutive duplicates of the just-stopped file so auto-advance moves to genuinely different content instead of replaying the same long mix from byte 0 (v2.3.15). Unit-tested |
 | `Diagnostics.kt` | Process-restart instrumentation (v2.3.16). `StreamerService.onCreate` logs `App START: v… processUptime=… downtimeSinceLastAlive=…s` via `startupLine`; the `PlaybackMonitor` loop persists a `last_alive_ms` stamp every ~10 s (SharedPreferences `diag`) so a relaunched process can report the silence gap. Surfaces how often Android kills the foreground service (the dominant "playback stops" cause — ~9 restarts/24h at IOI). Unit-tested |
 | `BiquadFilter.kt` | Single biquad IIR filter section — RBJ cookbook formulas, 5 filter types, frequency response calc |

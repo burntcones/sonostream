@@ -34,6 +34,11 @@ class ApiServer(
     @Volatile private var queueFiles: List<String> = emptyList()
     @Volatile private var queueIndex: Int = 0
     @Volatile private var queueSpeakerName: String = ""
+    @Volatile private var queueSpeakerUuid: String = ""
+
+    /** The queue's speaker, found by UUID so a group rename can't lose it. */
+    private fun queueSpeaker(): SonosSpeaker? =
+        SpeakerGroups.find(SonosManager.speakers, queueSpeakerUuid, queueSpeakerName)
     @Volatile private var lastMonitoredState: String = ""
     // Last state that wasn't UNKNOWN — outage polls return UNKNOWN and must not
     // erase what the speaker was doing before it went dark (auto-resume gate).
@@ -169,7 +174,7 @@ class ApiServer(
         val files = queueFiles
         val speakerName = queueSpeakerName
         if (files.isEmpty() || speakerName.isEmpty()) return
-        val sp = SonosManager.speakers[speakerName] ?: return
+        val sp = queueSpeaker() ?: return
         if (!Diagnostics.speakerUnreachableTooLong(SonosManager.lastOkAgeMs(sp.uuid), queueActive = true)) return
         val now = System.currentTimeMillis()
         if (now - lastUnreachableRescanMs < UNREACHABLE_RESCAN_INTERVAL_MS) return
@@ -177,7 +182,7 @@ class ApiServer(
         AudioProcessor.log("Monitor: ${sp.name} unanswering at ${sp.ip} for 90s+ — re-discovering (speaker may have a new IP)")
         try {
             SonosManager.discover(context)
-            val fresh = SonosManager.speakers[speakerName]
+            val fresh = queueSpeaker()
             AudioProcessor.log("Monitor: unreachable re-discovery found ${SonosManager.speakers.size} speaker(s)" +
                 (fresh?.let { " — ${it.name} now at ${it.ip}" } ?: ""))
             autoResumeCurrentTrack("speaker unreachable")
@@ -201,7 +206,7 @@ class ApiServer(
         }
         if (foreignSessionActive) return
         val files = queueFiles
-        val sp = SonosManager.speakers[queueSpeakerName] ?: return
+        val sp = queueSpeaker() ?: return
         val current = files.getOrNull(queueIndex) ?: return
         val state = SonosManager.getTransportInfo(sp)
         val speakerUri = SonosManager.getPositionInfo(sp).optString("uri", "")
@@ -303,7 +308,7 @@ class ApiServer(
         val files = queueFiles
         val speaker = queueSpeakerName
         if (files.isEmpty() || speaker.isEmpty()) return
-        val sp = SonosManager.speakers[speaker] ?: return
+        val sp = queueSpeaker() ?: return
 
         val state = SonosManager.getTransportInfo(sp)
         val prev = lastMonitoredState
@@ -580,8 +585,9 @@ class ApiServer(
         } catch (_: Exception) { 0 }
     }
 
-    private fun setServerQueue(speakerName: String, files: List<String>, startIndex: Int) {
+    private fun setServerQueue(speakerName: String, speakerUuid: String, files: List<String>, startIndex: Int) {
         queueSpeakerName = speakerName
+        queueSpeakerUuid = speakerUuid
         queueFiles = files
         queueIndex = startIndex.coerceIn(0, (files.size - 1).coerceAtLeast(0))
         lastMonitoredState = "TRANSITIONING"  // avoid false trigger on first poll
@@ -593,6 +599,7 @@ class ApiServer(
         AudioProcessor.log("Queue CLEARED: $reason")
         queueFiles = emptyList()
         queueSpeakerName = ""
+        queueSpeakerUuid = ""
         mix = null
     }
 
@@ -822,9 +829,17 @@ class ApiServer(
 
         return when (uri) {
             "/api/play" -> {
-                val speakerName = data.optString("speaker")
+                var speakerName = data.optString("speaker")
                 val filePath = data.optString("file")
-                val sp = SonosManager.speakers[speakerName]
+                var target = SonosManager.speakers[speakerName]
+                // Several speakers ticked: join them into one Sonos group so
+                // they play in sync, then play through its coordinator.
+                val groupArr = data.optJSONArray("group")
+                if (groupArr != null && groupArr.length() > 1 && filePath.isNotEmpty()) {
+                    val selected = (0 until groupArr.length()).mapNotNull { SonosManager.speakers[groupArr.getString(it)] }
+                    SonosManager.groupTogether(selected)?.let { target = it; speakerName = it.name }
+                }
+                val sp = target
                 if (sp == null || filePath.isEmpty()) {
                     jsonResponse(JSONObject().put("error", "Missing speaker or file"), Response.Status.BAD_REQUEST)
                 } else {
@@ -833,15 +848,15 @@ class ApiServer(
                     if (queueArr != null && queueArr.length() > 0) {
                         val files = (0 until queueArr.length()).map { queueArr.getString(it) }
                         val idx = data.optInt("queue_index", files.indexOf(filePath).coerceAtLeast(0))
-                        setServerQueue(speakerName, files, idx)
+                        setServerQueue(speakerName, sp.uuid, files, idx)
                     } else {
                         // Fallback: single-item queue so at least we don't try
                         // to auto-advance past a track the UI didn't queue up.
-                        setServerQueue(speakerName, listOf(filePath), 0)
+                        setServerQueue(speakerName, sp.uuid, listOf(filePath), 0)
                     }
 
                     if (crossfadeOn) {
-                        return jsonResponse(JSONObject().put("success", startMix(sp, queueIndex, 0, "user play")))
+                        return jsonResponse(JSONObject().put("success", startMix(sp, queueIndex, 0, "user play")).put("speaker", speakerName))
                     }
                     mix = null
                     val localIp = getLocalIp()
@@ -852,7 +867,7 @@ class ApiServer(
                     val audioUri = "http://$localIp:$port/audio/$encodedPath$cacheBust"
                     val title = File(filePath).nameWithoutExtension
                     val ok = SonosManager.playUri(sp, audioUri, title)
-                    jsonResponse(JSONObject().put("success", ok))
+                    jsonResponse(JSONObject().put("success", ok).put("speaker", speakerName))
                 }
             }
 
@@ -910,8 +925,11 @@ class ApiServer(
                         put("available_speakers", JSONArray(SonosManager.speakers.keys.toList()))
                     }, Response.Status.BAD_REQUEST)
                 } else {
+                    // A group gets the same level on every speaker in it —
+                    // volume is per speaker on Sonos, and one knob should move both.
+                    val ok = SonosManager.groupUnits(sp).map { SonosManager.setVolume(it, vol) }.all { it }
                     jsonResponse(JSONObject().apply {
-                        put("success", SonosManager.setVolume(sp, vol))
+                        put("success", ok)
                         put("speaker", speakerName)
                         put("volume", vol)
                     })
