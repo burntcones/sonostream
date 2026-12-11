@@ -1,6 +1,6 @@
 {
-  "versionCode": 48,
-  "versionName": "2.3.26",
-  "apkUrl": "https://github.com/burntcones/sonostream/releases/download/v2.3.26/aux.apk",
-  "releaseNotes": "When you tick more than one speaker, Aux now groups them itself so they play in perfect sync — no Sonos app needed. The volume knob moves every speaker in the group."
+  "versionCode": 49,
+  "versionName": "2.3.27",
+  "apkUrl": "https://github.com/burntcones/sonostream/releases/download/v2.3.27/aux.apk",
+  "releaseNotes": "Fixes the 'Lost connection to speaker' warning that kept popping up when two speakers are grouped (music was never actually affected)."
 }
