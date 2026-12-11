@@ -8,7 +8,6 @@ import fi.iki.elonen.NanoHTTPD
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.*
-import java.net.URLDecoder
 
 class ApiServer(
     private val context: Context,
@@ -769,10 +768,14 @@ class ApiServer(
                 }
 
                 method == Method.GET && uri.startsWith("/api/status/") -> {
-                    val name = URLDecoder.decode(uri.removePrefix("/api/status/"), "UTF-8")
+                    // NanoHTTPD has already percent-decoded `uri`. Decoding again
+                    // turned the "+" in a group name ("IOI + IOI 2") into a space,
+                    // so every status poll 404'd and staff saw "Lost connection"
+                    // every few seconds while music played fine (IOI, 2026-12-11).
+                    val name = uri.removePrefix("/api/status/")
                     val sp = SonosManager.speakers[name]
                     if (sp == null) {
-                        jsonResponse(JSONObject().put("error", "Speaker not found"), Response.Status.NOT_FOUND)
+                        jsonResponse(JSONObject().put("error", "Speaker '$name' not found"), Response.Status.NOT_FOUND)
                     } else {
                         val state = SonosManager.getTransportInfo(sp)
                         val pos = SonosManager.getPositionInfo(sp)
@@ -1178,7 +1181,9 @@ class ApiServer(
     // ── Audio file serving with range support ───────────────────────────
 
     private fun serveAudio(session: IHTTPSession, uri: String): Response {
-        val relPath = URLDecoder.decode(uri.removePrefix("/audio/").split("?")[0], "UTF-8")
+        // NanoHTTPD has already percent-decoded `uri`; decoding again turns a
+        // "+" in a file name into a space (file not found).
+        val relPath = uri.removePrefix("/audio/").split("?")[0]
         val file = resolveAudioFile(relPath) ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "File not found")
 
         // Use EQ decode path when any band has non-zero gain; otherwise serve

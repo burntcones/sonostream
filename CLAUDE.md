@@ -149,7 +149,7 @@ Sonos device XML has both `RenderingControl` and `GroupRenderingControl` service
 ## Open Bugs
 
 ### "Lost Connection" Toast Still Appears Occasionally
-**Status:** Intermittent. Improved by chained `setTimeout` (no overlapping polls), 2 s SOAP timeouts, raised failure threshold to 5. Hasn't recurred frequently in recent dumps.
+**Status:** One cause fixed in v2.3.27: **any grouped speaker**. NanoHTTPD already percent-decodes `session.uri`, and `/api/status/` decoded it a second time with `URLDecoder`, which turns `+` into a space. "IOI + IOI 2" became "IOI   IOI 2", so every poll 404'd and the toast fired every few seconds while playback was fine (IOI 2026-12-11, right after v2.3.26 grouped the speakers). `/audio/` had the same double decode, so a file with `+` in its name 404'd. Never `URLDecoder` a NanoHTTPD `uri`. Other causes are still possible, mitigated by chained `setTimeout`, 2 s SOAP timeouts and a fail threshold of 5.
 
 ### Next/Prev from Notification When Backgrounded
 **Status:** Known limitation. `onSkipToNext`/`onSkipToPrevious` use `MainActivity.evaluateJs("playNext()")` which requires the WebView to be active. With the server-side queue from v2.3.3 onwards, this could be moved to Kotlin (use `queueIndex` directly). Not yet done.
@@ -167,7 +167,7 @@ export ANDROID_HOME="$HOME/Library/Android/sdk"
 - Repo: github.com/burntcones/sonostream (public)
 - `gh` CLI is authenticated as `burntcones`
 - OTA manifest: `update.json` in repo root (raw URL: `https://raw.githubusercontent.com/burntcones/sonostream/main/update.json`)
-- Current version: versionCode 48, versionName 2.3.26
+- Current version: versionCode 49, versionName 2.3.27
 
 ## OTA Update Workflow
 1. Bump `versionCode` and `versionName` in `app/build.gradle`
